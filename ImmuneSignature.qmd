@@ -1,0 +1,365 @@
+---
+title: "Signature_Analysis"
+author: "Adrien Osakwe"
+format: html
+editor: visual
+---
+
+```{r,message=F,warning=F}
+set.seed(1234)
+library(SpaTM)
+library(scran)
+library(Matrix)
+library(tidyverse)
+library(ggpubr)
+```
+
+## Load Data and Signatures
+
+```{r}
+
+cmat <- read.csv('../LS_GTM/Data/raw_counts.csv')
+cmat <- cmat[!duplicated(cmat$Symbol),]
+rownames(cmat) <- cmat$Symbol
+cmat <- cmat[,3:ncol(cmat)]
+colnames(cmat) <- str_replace(colnames(cmat),'\\.','-')
+cmat <- as.matrix(cmat)
+
+
+
+
+
+meta_df <- data.frame(row.names = colnames(cmat),
+                      Sample = colnames(cmat),
+                      TotalCounts = colSums(cmat))
+
+
+rm_samples <- '../LS_GTM/meta/remove_samples.txt'
+age_meta <- '../LS_GTM/meta/patient_meta.csv'
+ls_meta <- '../LS_GTM/meta/LS_Meta.csv'
+
+all_samples <- rownames(meta_df)
+age_meta <- read.csv(age_meta,header = T,na.strings = "N/A")
+ls_meta <- read.csv(ls_meta, header = T,na.strings = "N/A")
+
+rm_samples <- colnames(read.csv(rm_samples))
+meta_df <- meta_df[!rownames(meta_df) %in% rm_samples,]
+meta_df$Cond <- NA
+meta_df$Cond[str_detect(rownames(meta_df),"CSU")] <- 'CSU'
+meta_df$Cond[str_detect(rownames(meta_df),"LS")] <- 'LS'
+meta_df$Cond[str_detect(rownames(meta_df),"N")] <- 'CTRL'
+meta_df$Cond[str_detect(rownames(meta_df),"CTRL")] <- 'CTRL'
+rownames(meta_df) <- str_replace(rownames(meta_df),"\\.","-")
+
+meta_df$Age <- age_meta$Age[match(rownames(meta_df),age_meta$Patient)]
+meta_df$Sex <- age_meta$Sex[match(rownames(meta_df),age_meta$Patient)]
+meta_df$GCL <- NA
+meta_df$GCL[match(ls_meta$Sample.Name,rownames(meta_df))] <- ls_meta$Subtype..HC..Generalized..Circumscribed..Linear.
+meta_df$GCL[meta_df$Cond == 'CTRL'] <- 'Healthy'
+meta_df$Activity <- NA
+meta_df$Activity[match(ls_meta$Sample.Name,rownames(meta_df))] <- ls_meta$Activity..Healthy..Inactive..Active.
+meta_df$Activity[meta_df$Cond == 'CTRL'] <- 'Healthy'
+meta_df$Group <- NA
+meta_df$Group[match(ls_meta$Sample.Name,rownames(meta_df))] <- ls_meta$Group..Fibrotic.Inflammatory.
+meta_df$Group[meta_df$Cond == 'CTRL'] <- 'Healthy'
+meta_df$Cond[meta_df$Cond == 'CTRL'] <- 'Healthy'
+
+##Align with cmat
+keep.samples <- intersect(colnames(cmat),rownames(meta_df))
+meta_df <- meta_df[keep.samples,]
+cmat <- cmat[,keep.samples]
+table(colnames(cmat) == rownames(meta_df))
+
+
+##Need to create SummarizedTopicExperiment
+imm_se <- SingleCellExperiment(assays = list(counts = cmat))
+colData(imm_se) <- as(meta_df,'DFrame')
+imm_se <- imm_se[,imm_se$Cond != 'LS']
+library(biomaRt)
+
+# Connect to the Ensembl database
+mart <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+
+# Get mitochondrial genes (genes located on the mitochondrial genome)
+mito_genes <- getBM(
+  attributes = c("hgnc_symbol", "ensembl_gene_id", "chromosome_name"),
+  filters = "chromosome_name", 
+  values = "MT", 
+  mart = mart
+)
+
+#Background genes
+library(readr)
+CSU_Unfiltered <- read_csv("CSU/CSU_Unfiltered.csv")
+bg.genes <- CSU_Unfiltered$Symbol[CSU_Unfiltered$P.Value > 0.05 & abs(CSU_Unfiltered$logFC) < 1]
+backup <- imm_se
+```
+
+```{r}
+#Loading and setting gene signatures
+imm_se <- backup
+imm_sig <- readRDS('./Manuscript/IMM_SIG.rds')
+tcell <- read.csv("./Manuscript/tcell_ex.out",header = F)
+tcell <- data.frame(genes = tcell$V1,signature = 'Tcell Exhaustion',Source = 'Lin Zhang et al. 2022 Plos One')
+tcell$genes <- str_replace(tcell$genes,' ','')
+#imm_sig <- rbind(tcell,imm_sig)
+#imm_sig <- rbind(imm_sig,P16)
+imm_sig <- imm_sig %>%
+    #dplyr::filter(Source == 'Xcell') %>%
+    #dplyr::filter(Source == 'CIBERSORT') %>%
+    #dplyr::filter(Source == 'Lin Zhang et al. 2022 Plos One') %>%
+    #dplyr::filter(Source == 'Elvis') %>%
+    #dplyr::filter(str_detect(signature,'Th')) %>%
+    dplyr::select(genes,signature) %>%
+    dplyr::distinct()
+
+#imm_sig <- imm_sig[imm_sig$genes %in% rownames(imm_se),]
+
+K <- length(unique(imm_sig$signature)) + 1
+keep.genes <- intersect(rownames(imm_se),c(imm_sig$genes,bg.genes))
+imm_se <- imm_se[keep.genes,]
+imm_sig <- imm_sig[imm_sig$genes %in% keep.genes,]
+bg.genes <- bg.genes[bg.genes %in% keep.genes & !bg.genes %in% imm_sig$genes]
+imm_phi <- matrix(0,nrow = nrow(imm_se),ncol = K)
+
+rownames(imm_phi) <- rownames(imm_se)
+
+imm_sigs <- unique(imm_sig$signature)
+colnames(imm_phi) <- c(imm_sigs,'Background')
+
+for (sig in imm_sigs){
+  cur_genes <- imm_sig$genes[imm_sig$signature == sig]
+  imm_phi[cur_genes,sig] <- 1
+  imm_phi[cur_genes,sig] <- imm_phi[cur_genes,sig]/sum(imm_phi[cur_genes,sig])
+  
+}
+
+#Background topic
+imm_phi[bg.genes,K] <- 1/length(bg.genes)
+#imm_phi[,K] <- 1/nrow(imm_phi)
+table(imm_sig$signature)
+```
+
+## Infer Topics
+
+```{r}
+imm_se <- SingleCellTopicExperiment(imm_se,
+                                K = K)
+
+imm_se$Cond <- factor(imm_se$Cond,levels = c('Healthy','CSU'))
+
+imm_se <- inferTopics(imm_se,
+                  num_threads = 6,
+                  maxiter = 150,
+                  verbal = T,
+                  phi = imm_phi,
+                  burnin = 100)
+imm_se <- buildTheta(imm_se)
+```
+
+```{r}
+theta_df <- theta(imm_se)
+colnames(theta_df) <- colnames(imm_phi)
+res_df <- cbind(as.data.frame(colData(imm_se)),
+                theta_df)
+
+library(reshape2)
+res_df <- melt(res_df)
+```
+
+```{r}
+library(ggpubr)
+library(dplyr)
+
+# Assume cur_res is defined as:
+cur_res <- res_df %>%
+  filter(variable %in% colnames(imm_phi))
+
+# Your predefined comparisons and color lists
+ls_compare <- list(
+  Cond = list(c('Healthy','CSU')))
+
+
+csu_color <- list(
+  Cond = c("#00AFBB",'#E63946'))
+# We will loop over each grouping factor in ls_compare 
+# and then over each cell (i.e. each unique signature in cur_res$variable)
+all_results <- list()
+
+for (cur_comp in names(ls_compare)) {
+  for (cell in unique(cur_res$variable)) {
+    # Filter the data for this cell/signature
+    cur_res_cell <- cur_res %>% filter(variable == cell)  %>% 
+      dplyr::select(variable,cur_comp,value) %>%
+      na.omit()
+    
+    
+    # Calculate means for each group
+    group_means <- cur_res_cell %>%
+      group_by(!!sym(cur_comp)) %>%
+      summarize(mean_value = mean(value, na.rm = TRUE),
+                sd_value = sd(value, na.rm = TRUE),
+                n = n())
+    
+    # Create formula for compare_means
+    fml <- as.formula(paste("value ~", cur_comp))
+    
+    # Run the comparisons using compare_means() from ggpubr
+    test_res <- compare_means(
+      formula = fml,
+      data = cur_res_cell,
+      method = "wilcox.test",
+      p.adjust.method = "BH",
+      comparisons = ls_compare[[cur_comp]]
+    )
+    
+    # Add group means to test results
+    test_res <- test_res %>%
+      mutate(
+        group1_mean = sapply(group1, function(g) {
+          group_means$mean_value[group_means[[cur_comp]] == g]
+        }),
+        group2_mean = sapply(group2, function(g) {
+          group_means$mean_value[group_means[[cur_comp]] == g]
+        })
+      )
+    
+    # Add columns for the current cell and grouping factor
+    test_res <- test_res %>%
+      mutate(variable = cell,
+             comparison_factor = cur_comp)
+    
+    all_results[[paste(cur_comp, cell, sep = "_")]] <- test_res
+  }
+}
+
+# Combine all the results into one data.frame
+final_results <- do.call(rbind, all_results)
+
+```
+
+```{r}
+
+# Create new plots using the final_results data frame
+# (final_results contains the statistics computed using the filtered data)
+all_plots <- list()
+for (cur_comp in names(ls_compare)) {
+  cur_plots <- list()
+  for (cell in unique(cur_res$variable)) {
+    # Use the full data for plotting so that omitted groups are retained
+    plot_data <- cur_res %>% filter(variable == cell) %>% 
+      dplyr::select(variable,cur_comp,value) %>%
+      na.omit()
+    
+    # For the statistics, create a filtered version (without unwanted levels)
+    stat_data <- plot_data
+
+    
+    # Subset the final_results (computed on filtered data) for the current factor and cell
+    stat_subset <- final_results %>% 
+      filter(variable == cell, comparison_factor == cur_comp)
+    
+    # Compute a base y.position from the full data so that annotations are high enough
+    base_y <- max(plot_data$value, na.rm = TRUE)
+    base_y <- base_y * ifelse(base_y > 0.9,1,1.01)
+    stat_subset <- stat_subset %>%
+      arrange(p.adj) %>%
+      mutate(y.position = base_y + (row_number()-1) * 0.01 * base_y)  # increase step.increase
+    
+    # Generate the boxplot using the full data (plot_data)
+    p <- ggboxplot(plot_data,
+                   x = cur_comp, 
+                   y = "value",
+                   fill = cur_comp,
+                   palette = csu_color[[cur_comp]],
+                   add = "jitter",
+                   outlier.shape = NA) +
+      # Annotate using stat_pvalue_manual with increased step.increase
+      stat_pvalue_manual(stat_subset,
+                         label = "p.adj",
+                         xmin = "group1",
+                         xmax = "group2",
+                         y.position = "y.position",
+                         tip.length = 0.01,
+                         bracket.size = 0.5,
+                         size = 8,
+                         step.increase = 0.01) +  
+      theme_minimal(base_size = 20) +
+      theme(
+        axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.title.x = element_blank(),
+        plot.title = element_text(hjust = 0.5),
+        axis.line = element_line(linewidth = 1),
+        axis.ticks = element_line(linewidth = 1)
+      ) +
+      labs(
+        #title = cell,
+        x = cur_comp,
+        y = "Activity Score"
+      )
+    
+    cur_plots[[cell]] <- p
+  }
+  all_plots[[cur_comp]] <- cur_plots
+}
+
+```
+
+```{r}
+library(patchwork)
+final_plots <- list()
+for (var in unique(cur_res$variable)){
+  final_plots[[var]] <- wrap_plots(all_plots[[1]][[var]]) +
+  plot_annotation(title = paste(var,"Signature"),
+                  theme = theme(plot.title = element_text(size = 20,
+                                                          face = "bold",
+                                                          hjust = 0.425))) + plot_layout(guides = 'collect')
+
+}
+
+
+
+for ( a in unique(cur_res$variable)){
+  #png(paste("./Manuscript/ImmSig/png/",str_replace_all(a," ",''),"_boxplot.png",sep = ''),width = 775,height = 520)
+  print(final_plots[[a]])
+  #ggsave(paste("./Manuscript/ImmSig/",str_replace_all(a," ",''),"_boxplot.pdf",sep = ''),width =8,height = 8,device = 'pdf')
+  #dev.off()
+}
+```
+
+## P16 Expression
+
+```{r}
+imm_se <- SingleCellExperiment(assays = list(counts = cmat))
+meta_df$Batch <- 'Netchiporouk'
+meta_df$Batch[str_detect(rownames(meta_df),'N')] <- 'LeFrancois2'
+meta_df$Batch[rownames(meta_df) %in% c('N4','N5','N6','N9')] <- 'LeFrancois1'
+colData(imm_se) <- as(meta_df,'DFrame')
+imm_se <- imm_se[,imm_se$Cond != 'LS']
+
+library(edgeR)
+keep.genes <- apply(counts(imm_se),1,function(a){length(which(a >= 30))}) > 22
+d0 <- DGEList(as.matrix(counts(imm_se)[keep.genes,]))
+d0 <- calcNormFactors(d0)
+group <- imm_se$Cond
+d0$samples$group <- group
+batch <- imm_se$Batch
+
+cur_se <- SummarizedExperiment(
+  assays = list(counts = cpm(d0)),
+  colData = colData(imm_se)
+)
+
+mm <- model.matrix(~0 + group + batch)
+y <- voom(d0, mm, plot = T)
+
+
+cur_se$P16 <- assay(cur_se,'counts')['CDKN2A',]
+
+df <- as.data.frame(colData(cur_se))
+
+
+ggplot(df,aes(Cond,P16,fill = Cond)) + 
+  geom_boxplot()
+```
